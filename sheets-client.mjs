@@ -1,0 +1,342 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DATA_DIR, getCredentials, getValidAccessToken } from './auth-handler.mjs';
+
+const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
+const SPREADSHEET_ID_FILE = path.join(DATA_DIR, '.spreadsheet_id');
+const SPREADSHEET_ID_RE = /^[a-zA-Z0-9-_]{10,128}$/;
+
+export const ITEMS_HEADERS = [
+  'id',
+  'name',
+  'category',
+  'storage_location',
+  'quantity',
+  'unit',
+  'expires_at',
+  'nutrition_notes',
+  'added_at',
+  'updated_at',
+  'status',
+];
+
+export const LOG_HEADERS = [
+  'id',
+  'item_id',
+  'item_name',
+  'action',
+  'delta_quantity',
+  'timestamp',
+  'note',
+];
+
+let initializedSheetId = null;
+let initPromise = null;
+let writeQueue = Promise.resolve();
+
+export function withWriteLock(fn) {
+  const next = writeQueue.then(fn, fn);
+  writeQueue = next.catch(() => {});
+  return next;
+}
+
+function validateSpreadsheetId(id) {
+  if (!id || id.includes('your-google-sheet-id') || id.includes('<')) {
+    return null;
+  }
+  if (!SPREADSHEET_ID_RE.test(id)) {
+    throw new Error('Invalid GOOGLE_SPREADSHEET_ID format.');
+  }
+  return id;
+}
+
+async function sheetsFetch(url, options = {}, attempt = 0) {
+  const token = await getValidAccessToken();
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if ([429, 500, 502, 503, 504].includes(res.status) && attempt < 3) {
+    const delayMs = 250 * Math.pow(2, attempt) + Math.floor(Math.random() * 100);
+    await new Promise((r) => setTimeout(r, delayMs));
+    return sheetsFetch(url, options, attempt + 1);
+  }
+
+  const text = await res.text();
+  let parsed = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = { rawText: text };
+  }
+  if (!res.ok) {
+    if (res.status === 400 || res.status === 404) {
+      initializedSheetId = null;
+    }
+    const msg = parsed?.error?.message || `Google Sheets API HTTP ${res.status}`;
+    throw new Error(`Sheets API error (${res.status}): ${msg}`);
+  }
+  return parsed;
+}
+
+export async function getOrCreateSpreadsheetId() {
+  const { spreadsheetId } = getCredentials();
+  const validated = validateSpreadsheetId(spreadsheetId);
+  if (validated) return validated;
+
+  if (process.env.PORT) {
+    throw new Error(
+      'GOOGLE_SPREADSHEET_ID must be set in Cloud Run environment variables (refusing to create orphaned sheets on ephemeral instances).'
+    );
+  }
+
+  try {
+    if (fs.existsSync(SPREADSHEET_ID_FILE)) {
+      const saved = validateSpreadsheetId(fs.readFileSync(SPREADSHEET_ID_FILE, 'utf8').trim());
+      if (saved) return saved;
+    }
+  } catch {
+    // ignore
+  }
+
+  const created = await sheetsFetch(SHEETS_API, {
+    method: 'POST',
+    body: JSON.stringify({
+      properties: { title: 'Food Inventory (MCP)' },
+      sheets: [
+        { properties: { title: 'items' } },
+        { properties: { title: 'inventory_log' } },
+      ],
+    }),
+  });
+
+  const newId = created.spreadsheetId;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(SPREADSHEET_ID_FILE, newId, { mode: 0o600 });
+  } catch {
+    // non-fatal if filesystem is read-only
+  }
+  return newId;
+}
+
+export async function ensureInitialized() {
+  const spreadsheetId = await getOrCreateSpreadsheetId();
+  if (initializedSheetId === spreadsheetId) return spreadsheetId;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    try {
+      const encodedId = encodeURIComponent(spreadsheetId);
+      const meta = await sheetsFetch(
+        `${SHEETS_API}/${encodedId}?fields=sheets.properties.title`
+      );
+      const existingTitles = new Set(
+        (meta.sheets || []).map((s) => s.properties?.title).filter(Boolean)
+      );
+
+      const requests = [];
+      if (!existingTitles.has('items')) {
+        requests.push({ addSheet: { properties: { title: 'items' } } });
+      }
+      if (!existingTitles.has('inventory_log')) {
+        requests.push({ addSheet: { properties: { title: 'inventory_log' } } });
+      }
+      if (requests.length > 0) {
+        await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
+          method: 'POST',
+          body: JSON.stringify({ requests }),
+        });
+      }
+
+      const headerBatch = await sheetsFetch(
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:K1&ranges=inventory_log!A1:G1`
+      );
+      const ranges = headerBatch.valueRanges || [];
+      const itemsHeaderMissing = !ranges[0]?.values || ranges[0].values.length === 0;
+      const logHeaderMissing = !ranges[1]?.values || ranges[1].values.length === 0;
+
+      const headerUpdates = [];
+      if (itemsHeaderMissing) {
+        headerUpdates.push({ range: 'items!A1:K1', values: [ITEMS_HEADERS] });
+      }
+      if (logHeaderMissing) {
+        headerUpdates.push({ range: 'inventory_log!A1:G1', values: [LOG_HEADERS] });
+      }
+      if (headerUpdates.length > 0) {
+        await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
+          method: 'POST',
+          body: JSON.stringify({
+            valueInputOption: 'RAW',
+            data: headerUpdates,
+          }),
+        });
+      }
+
+      initializedSheetId = spreadsheetId;
+      return spreadsheetId;
+    } finally {
+      initPromise = null;
+    }
+  })();
+
+  return initPromise;
+}
+
+function parseQuantity(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const cleaned = String(raw ?? '0').replace(/,/g, '').trim();
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function rowToItem(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    name: String(row[1] || '').trim(),
+    category: String(row[2] || 'other').trim().toLowerCase(),
+    storage_location: String(row[3] || 'pantry').trim().toLowerCase(),
+    quantity: parseQuantity(row[4]),
+    unit: String(row[5] || 'count').trim(),
+    expires_at: row[6] ? String(row[6]).trim() : null,
+    nutrition_notes: String(row[7] || ''),
+    added_at: String(row[8] || '').trim(),
+    updated_at: String(row[9] || '').trim(),
+    status: String(row[10] || 'active').trim().toLowerCase(),
+  };
+}
+
+function itemToRow(item) {
+  return [
+    item.id,
+    item.name,
+    item.category,
+    item.storage_location,
+    Number.isFinite(Number(item.quantity)) ? Number(item.quantity) : 0,
+    item.unit,
+    item.expires_at || '',
+    item.nutrition_notes || '',
+    item.added_at,
+    item.updated_at,
+    item.status,
+  ];
+}
+
+function logToRow(l) {
+  return [
+    l.id,
+    l.item_id,
+    l.item_name,
+    l.action,
+    Number.isFinite(Number(l.delta_quantity)) ? Number(l.delta_quantity) : 0,
+    l.timestamp,
+    l.note || '',
+  ];
+}
+
+export async function getAllItems() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/items!A2:K?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const rows = data.values || [];
+  return rows.map((row, idx) => rowToItem(row, idx + 2)).filter((item) => item.id || item.name);
+}
+
+export async function appendItems(items, logEntries) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/items!A:K:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: items.map(itemToRow) }),
+      }
+    );
+    if (logEntries.length > 0) {
+      await sheetsFetch(
+        `${SHEETS_API}/${encodedId}/values/inventory_log!A:G:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ values: logEntries.map(logToRow) }),
+        }
+      );
+    }
+  });
+}
+
+export async function updateItemRow(rowNumber, expectedId, item, logEntry) {
+  return batchUpdateItems([{ rowNumber, expectedId, item }], logEntry ? [logEntry] : []);
+}
+
+export async function batchUpdateItems(updates, logEntries = []) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+
+    // Verify expected row IDs right before writing to prevent TOCTOU drift
+    const idRanges = updates
+      .map((u) => `ranges=${encodeURIComponent(`items!A${u.rowNumber}:A${u.rowNumber}`)}`)
+      .join('&');
+    const check = await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchGet?${idRanges}`);
+    const valueRanges = check.valueRanges || [];
+    for (let i = 0; i < updates.length; i++) {
+      const actualId = String(valueRanges[i]?.values?.[0]?.[0] || '').trim();
+      if (updates[i].expectedId && actualId !== updates[i].expectedId) {
+        throw new Error(
+          `Row ${updates[i].rowNumber} shifted or changed (expected ID "${updates[i].expectedId}", found "${actualId}"). Please retry.`
+        );
+      }
+    }
+
+    await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: updates.map((u) => ({
+          range: `items!A${u.rowNumber}:K${u.rowNumber}`,
+          values: [itemToRow(u.item)],
+        })),
+      }),
+    });
+
+    if (logEntries.length > 0) {
+      await sheetsFetch(
+        `${SHEETS_API}/${encodedId}/values/inventory_log!A:G:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ values: logEntries.map(logToRow) }),
+        }
+      );
+    }
+  });
+}
+
+export async function getInventoryLogs() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/inventory_log!A2:G?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const rows = data.values || [];
+  return rows
+    .map((r) => ({
+      id: String(r[0] || ''),
+      item_id: String(r[1] || ''),
+      item_name: String(r[2] || ''),
+      action: String(r[3] || ''),
+      delta_quantity: parseQuantity(r[4]),
+      timestamp: String(r[5] || ''),
+      note: String(r[6] || ''),
+    }))
+    .reverse();
+}

@@ -1,0 +1,11 @@
+node_modules/
+.git/
+.env
+.env.*
+!.env.example
+.tokens.json
+.spreadsheet_id
+service-account.json
+.DS_Store
+README.md
+AGENTS.md
