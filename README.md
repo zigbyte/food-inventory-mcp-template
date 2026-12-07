@@ -35,6 +35,29 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 11. `get_budget_report` — Weekly/monthly spend vs. budget caps, spend by store, discarded waste cost with price-coverage `%`, and optional store unit-price comparison.
 12. `get_shopping_list` — Generate a restock and meal-plan shopping list from recently depleted/discarded items (`lookback_days`) and optional planned `recipe_names`.
 
+### What You Can Do (Sample Prompts)
+
+Once connected in Gemini (or any MCP client), you can talk to your kitchen & grocery ERP naturally:
+
+* **Log a grocery haul + receipt total in one shot:**
+  > *"I just shopped at Costco and spent $128.40 total. Add 1.5 kg chicken breast ($16.99) to the freezer, 1.36 kg Greek yogurt (expires 2026-12-22) to the fridge, and 2 bags rolled oats to the pantry."*
+  *(Calls `add_items` with `trip` to log both the items and the receipt total.)*
+* **Triage expiring food & get dinner ideas (skipping recipes you hated):**
+  > *"What's expiring soon or sitting in the fridge too long? Suggest a high-protein dinner using what I have, and don't suggest anything I rated poorly."*
+  *(Calls `get_inventory_summary` + `list_recipes`.)*
+* **Cook a batch meal & save freezer leftovers:**
+  > *"I cooked Turkey Chili using 1 kg ground turkey and 1 can red beans, and froze 4 portions. Log the recipe too."*
+  *(Calls `consume_batch` with `yield_items` and `recipe` in one flow.)*
+* **Rate & remember recipes you've tested:**
+  > *"Give the Turkey Chili 5/5, mark would make again, and note: 'Great meal prep, add extra smoked paprika next time.'"*
+  *(Calls `log_recipe` to update the existing `recipes` row in place.)*
+* **Generate a smart shopping list:**
+  > *"What should I buy this week based on what I ran out of recently, plus whatever I'm missing to make Salmon Bowls?"*
+  *(Calls `get_shopping_list`.)*
+* **Track budgets, food waste & cheapest stores:**
+  > *"Set my monthly grocery budget to $450."* / *"How much have I spent this month, how much food did I waste, and where is chicken breast cheapest?"*
+  *(Calls `set_budget` / `get_budget_report`.)*
+
 ---
 
 ## Installation & Cloud Run Deployment (From Scratch)
