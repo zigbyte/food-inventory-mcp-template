@@ -18,6 +18,8 @@ export const ITEMS_HEADERS = [
   'added_at',
   'updated_at',
   'status',
+  'total_cost',
+  'store',
 ];
 
 export const LOG_HEADERS = [
@@ -42,6 +44,23 @@ export const RECIPES_HEADERS = [
   'times_made',
   'last_made_at',
   'created_at',
+  'updated_at',
+];
+
+export const RECEIPTS_HEADERS = [
+  'id',
+  'date',
+  'store',
+  'total_paid',
+  'category',
+  'note',
+];
+
+export const BUDGETS_HEADERS = [
+  'id',
+  'period',
+  'category',
+  'cap_amount',
   'updated_at',
 ];
 
@@ -128,6 +147,8 @@ export async function getOrCreateSpreadsheetId() {
         { properties: { title: 'items' } },
         { properties: { title: 'inventory_log' } },
         { properties: { title: 'recipes' } },
+        { properties: { title: 'receipts' } },
+        { properties: { title: 'budgets' } },
       ],
     }),
   });
@@ -167,6 +188,12 @@ export async function ensureInitialized() {
       if (!existingTitles.has('recipes')) {
         requests.push({ addSheet: { properties: { title: 'recipes' } } });
       }
+      if (!existingTitles.has('receipts')) {
+        requests.push({ addSheet: { properties: { title: 'receipts' } } });
+      }
+      if (!existingTitles.has('budgets')) {
+        requests.push({ addSheet: { properties: { title: 'budgets' } } });
+      }
       if (requests.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
           method: 'POST',
@@ -175,22 +202,36 @@ export async function ensureInitialized() {
       }
 
       const headerBatch = await sheetsFetch(
-        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:K1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1`
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1`
       );
       const ranges = headerBatch.valueRanges || [];
-      const itemsHeaderMissing = !ranges[0]?.values || ranges[0].values.length === 0;
+      const itemsHeaderRow = ranges[0]?.values?.[0] || [];
       const logHeaderMissing = !ranges[1]?.values || ranges[1].values.length === 0;
       const recipesHeaderMissing = !ranges[2]?.values || ranges[2].values.length === 0;
+      const receiptsHeaderMissing = !ranges[3]?.values || ranges[3].values.length === 0;
+      const budgetsHeaderMissing = !ranges[4]?.values || ranges[4].values.length === 0;
 
       const headerUpdates = [];
-      if (itemsHeaderMissing) {
-        headerUpdates.push({ range: 'items!A1:K1', values: [ITEMS_HEADERS] });
+      if (itemsHeaderRow.length === 0) {
+        headerUpdates.push({ range: 'items!A1:M1', values: [ITEMS_HEADERS] });
+      } else if (itemsHeaderRow.length < ITEMS_HEADERS.length) {
+        // Safely append only new trailing columns (L:M) without touching existing A1:K1
+        headerUpdates.push({
+          range: 'items!L1:M1',
+          values: [ITEMS_HEADERS.slice(11)],
+        });
       }
       if (logHeaderMissing) {
         headerUpdates.push({ range: 'inventory_log!A1:G1', values: [LOG_HEADERS] });
       }
       if (recipesHeaderMissing) {
         headerUpdates.push({ range: 'recipes!A1:L1', values: [RECIPES_HEADERS] });
+      }
+      if (receiptsHeaderMissing) {
+        headerUpdates.push({ range: 'receipts!A1:F1', values: [RECEIPTS_HEADERS] });
+      }
+      if (budgetsHeaderMissing) {
+        headerUpdates.push({ range: 'budgets!A1:E1', values: [BUDGETS_HEADERS] });
       }
       if (headerUpdates.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
@@ -219,6 +260,14 @@ function parseQuantity(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function parseOptionalCost(raw) {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const cleaned = String(raw).replace(/[$,\s]/g, '');
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 function rowToItem(row, rowNumber) {
   return {
     rowNumber,
@@ -233,6 +282,8 @@ function rowToItem(row, rowNumber) {
     added_at: String(row[8] || '').trim(),
     updated_at: String(row[9] || '').trim(),
     status: String(row[10] || 'active').trim().toLowerCase(),
+    total_cost: parseOptionalCost(row[11]),
+    store: String(row[12] || '').trim(),
   };
 }
 
@@ -249,6 +300,8 @@ function itemToRow(item) {
     item.added_at,
     item.updated_at,
     item.status,
+    item.total_cost !== null && item.total_cost !== undefined ? Number(item.total_cost) : '',
+    item.store || '',
   ];
 }
 
@@ -268,7 +321,7 @@ export async function getAllItems() {
   const spreadsheetId = await ensureInitialized();
   const encodedId = encodeURIComponent(spreadsheetId);
   const data = await sheetsFetch(
-    `${SHEETS_API}/${encodedId}/values/items!A2:K?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+    `${SHEETS_API}/${encodedId}/values/items!A2:M?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
   );
   const rows = data.values || [];
   return rows.map((row, idx) => rowToItem(row, idx + 2)).filter((item) => item.id || item.name);
@@ -279,7 +332,7 @@ export async function appendItems(items, logEntries) {
     const spreadsheetId = await ensureInitialized();
     const encodedId = encodeURIComponent(spreadsheetId);
     await sheetsFetch(
-      `${SHEETS_API}/${encodedId}/values/items!A:K:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      `${SHEETS_API}/${encodedId}/values/items!A:M:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
       {
         method: 'POST',
         body: JSON.stringify({ values: items.map(itemToRow) }),
@@ -326,7 +379,7 @@ export async function batchUpdateItems(updates, logEntries = []) {
       body: JSON.stringify({
         valueInputOption: 'RAW',
         data: updates.map((u) => ({
-          range: `items!A${u.rowNumber}:K${u.rowNumber}`,
+          range: `items!A${u.rowNumber}:M${u.rowNumber}`,
           values: [itemToRow(u.item)],
         })),
       }),
@@ -430,7 +483,7 @@ export async function getItemsAndRecipes() {
   const spreadsheetId = await ensureInitialized();
   const encodedId = encodeURIComponent(spreadsheetId);
   const data = await sheetsFetch(
-    `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent('items!A2:K')}&ranges=${encodeURIComponent('recipes!A2:L')}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+    `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent('items!A2:M')}&ranges=${encodeURIComponent('recipes!A2:L')}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
   );
   const valueRanges = data.valueRanges || [];
   const itemRows = valueRanges[0]?.values || [];
@@ -484,4 +537,132 @@ export async function updateRecipeRow(rowNumber, expectedId, recipe) {
       }),
     });
   });
+}
+
+function rowToReceipt(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    date: String(row[1] || '').trim(),
+    store: String(row[2] || '').trim(),
+    total_paid: parseOptionalCost(row[3]) ?? 0,
+    category: String(row[4] || 'groceries').trim().toLowerCase(),
+    note: String(row[5] || '').trim(),
+  };
+}
+
+function receiptToRow(r) {
+  return [
+    r.id,
+    r.date,
+    r.store,
+    Number(r.total_paid),
+    r.category || 'groceries',
+    r.note || '',
+  ];
+}
+
+function rowToBudget(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    period: String(row[1] || 'monthly').trim().toLowerCase(),
+    category: String(row[2] || 'all').trim().toLowerCase(),
+    cap_amount: parseOptionalCost(row[3]) ?? 0,
+    updated_at: String(row[4] || '').trim(),
+  };
+}
+
+function budgetToRow(b) {
+  return [b.id, b.period, b.category, Number(b.cap_amount), b.updated_at];
+}
+
+export async function appendReceipt(receipt) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/receipts!A:F:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: [receiptToRow(receipt)] }),
+      }
+    );
+  });
+}
+
+export async function getAllBudgets() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/budgets!A2:E?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const rows = data.values || [];
+  return rows.map((row, idx) => rowToBudget(row, idx + 2)).filter((b) => b.id || b.period);
+}
+
+export async function upsertBudget(budget) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    const data = await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/budgets!A2:E?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+    );
+    const rows = (data.values || [])
+      .map((row, idx) => rowToBudget(row, idx + 2))
+      .filter((b) => b.id || b.period);
+    const existing = rows.find(
+      (b) => b.period === budget.period && b.category === budget.category
+    );
+
+    if (existing) {
+      const updated = {
+        ...existing,
+        cap_amount: budget.cap_amount,
+        updated_at: budget.updated_at,
+      };
+      await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'RAW',
+          data: [
+            {
+              range: `budgets!A${existing.rowNumber}:E${existing.rowNumber}`,
+              values: [budgetToRow(updated)],
+            },
+          ],
+        }),
+      });
+      return { action: 'updated', budget: updated };
+    }
+
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/budgets!A:E:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: [budgetToRow(budget)] }),
+      }
+    );
+    return { action: 'created', budget };
+  });
+}
+
+export async function getBudgetDataset() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent('receipts!A2:F')}&ranges=${encodeURIComponent('budgets!A2:E')}&ranges=${encodeURIComponent('items!A2:M')}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const valueRanges = data.valueRanges || [];
+  return {
+    receipts: (valueRanges[0]?.values || [])
+      .map((r, idx) => rowToReceipt(r, idx + 2))
+      .filter((r) => r.id || r.store),
+    budgets: (valueRanges[1]?.values || [])
+      .map((r, idx) => rowToBudget(r, idx + 2))
+      .filter((b) => b.id || b.period),
+    items: (valueRanges[2]?.values || [])
+      .map((r, idx) => rowToItem(r, idx + 2))
+      .filter((i) => i.id || i.name),
+  };
 }

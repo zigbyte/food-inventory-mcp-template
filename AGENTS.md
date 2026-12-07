@@ -15,11 +15,13 @@ This document enables any autonomous coding agent to install, deploy, verify, an
   2. `~/.local/share/food-inventory-mcp/service-account.json` file.
   3. `GOOGLE_REFRESH_TOKEN` env var or `~/.local/share/food-inventory-mcp/.tokens.json` (OAuth 2.0 fallback).
 * **Google Sheets Schema (`sheets-client.mjs`):**
-  * `items` (`A1:K1`): `id | name | category | storage_location | quantity | unit | expires_at | nutrition_notes | added_at | updated_at | status`
+  * `items` (`A1:M1`): `id | name | category | storage_location | quantity | unit | expires_at | nutrition_notes | added_at | updated_at | status | total_cost | store`
   * `inventory_log` (`A1:G1`): `id | item_id | item_name | action | delta_quantity | timestamp | note`
   * `recipes` (`A1:L1`): `id | name | rating | would_make_again | tags | key_ingredients | nutrition_notes | opinion_notes | times_made | last_made_at | created_at | updated_at`
+  * `receipts` (`A1:F1`): `id | date | store | total_paid | category | note`
+  * `budgets` (`A1:E1`): `id | period | category | cap_amount | updated_at`
   * Keep `status` (`active`, `consumed`, `discarded`) instead of deleting rows to preserve 12+ month retention.
-  * `ensureInitialized()` automatically creates missing tabs and header rows on first request without modifying existing tabs or rows.
+  * `ensureInitialized()` automatically creates missing tabs and appends missing trailing header columns (e.g. `items!L1:M1`) without modifying existing tabs or rows.
 
 ---
 

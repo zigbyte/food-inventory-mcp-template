@@ -8,14 +8,17 @@ import { getCredentials } from './auth-handler.mjs';
 import { getPublicOrigin, handleOAuthRoutes, verifyMcpBearerToken } from './mcp-oauth.mjs';
 import {
   appendItems,
+  appendReceipt,
   appendRecipe,
   batchUpdateItems,
   getAllItems,
   getAllRecipes,
+  getBudgetDataset,
   getInventoryLogs,
   getItemsAndRecipes,
   updateItemRow,
   updateRecipeRow,
+  upsertBudget,
 } from './sheets-client.mjs';
 
 const CATEGORY_ENUM = z.enum([
@@ -31,6 +34,9 @@ const CATEGORY_ENUM = z.enum([
 
 const LOCATION_ENUM = z.enum(['fridge', 'freezer', 'pantry']);
 const STATUS_ENUM = z.enum(['active', 'consumed', 'discarded']);
+const RECEIPT_CATEGORY_ENUM = z.enum(['groceries', 'dining', 'supplements', 'other']);
+const BUDGET_PERIOD_ENUM = z.enum(['weekly', 'monthly']);
+const BUDGET_CATEGORY_ENUM = z.enum(['all', 'groceries', 'dining', 'supplements', 'other']);
 
 const DATE_YYYY_MM_DD = z
   .string()
@@ -215,7 +221,7 @@ function createFoodInventoryServer() {
     'add_items',
     {
       description:
-        'Batch-add one or more food items or frozen meals to the cloud Google Sheet inventory.',
+        'Batch-add one or more food items or frozen meals to the cloud Google Sheet inventory, optionally logging the trip receipt total.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       inputSchema: {
         items: z
@@ -232,13 +238,31 @@ function createFoodInventoryServer() {
               carbs_g: z.number().finite().nonnegative().max(5_000).optional(),
               fat_g: z.number().finite().nonnegative().max(5_000).optional(),
               nutrition_notes: z.string().max(500).optional(),
+              total_cost: z
+                .number()
+                .finite()
+                .nonnegative()
+                .max(100_000)
+                .optional()
+                .describe('Optional line-item price paid'),
+              store: z.string().trim().max(100).optional().describe('Optional store name'),
             })
           )
           .min(1)
           .max(100),
+        trip: z
+          .object({
+            store: z.string().trim().min(1).max(100),
+            total_paid: z.number().finite().positive().max(100_000),
+            date: DATE_YYYY_MM_DD.optional(),
+            category: RECEIPT_CATEGORY_ENUM.default('groceries'),
+            note: z.string().max(300).optional(),
+          })
+          .optional()
+          .describe('Optional receipt-level total to log in the receipts tab for budgeting.'),
       },
     },
-    async ({ items }) => {
+    async ({ items, trip }) => {
       const now = new Date().toISOString();
       const newRows = [];
       const logEntries = [];
@@ -257,6 +281,8 @@ function createFoodInventoryServer() {
           added_at: now,
           updated_at: now,
           status: 'active',
+          total_cost: input.total_cost !== undefined ? input.total_cost : null,
+          store: input.store || trip?.store || '',
         };
         newRows.push(item);
         logEntries.push({
@@ -266,12 +292,37 @@ function createFoodInventoryServer() {
           action: 'added',
           delta_quantity: item.quantity,
           timestamp: now,
-          note: `Added to ${item.storage_location}`,
+          note: `Added to ${item.storage_location}${item.store ? ` (${item.store})` : ''}`,
         });
       }
 
       await appendItems(newRows, logEntries);
-      return textResult({ added_count: newRows.length, items: newRows });
+
+      let receiptResult;
+      let receiptWarning;
+      if (trip) {
+        try {
+          const receipt = {
+            id: crypto.randomUUID().slice(0, 12),
+            date: trip.date || now.slice(0, 10),
+            store: trip.store,
+            total_paid: trip.total_paid,
+            category: trip.category,
+            note: trip.note || `${newRows.length} items logged`,
+          };
+          await appendReceipt(receipt);
+          receiptResult = receipt;
+        } catch (err) {
+          receiptWarning = err?.message || String(err);
+        }
+      }
+
+      return textResult({
+        added_count: newRows.length,
+        items: newRows,
+        ...(receiptResult ? { receipt: receiptResult } : {}),
+        ...(receiptWarning ? { receipt_warning: receiptWarning } : {}),
+      });
     }
   );
 
@@ -367,6 +418,8 @@ function createFoodInventoryServer() {
           storage_location: LOCATION_ENUM.optional(),
           expires_at: z.union([DATE_YYYY_MM_DD, z.literal('')]).optional(),
           nutrition_notes: z.string().max(500).optional(),
+          total_cost: z.number().finite().nonnegative().max(100_000).optional(),
+          store: z.string().trim().max(100).optional(),
           status: STATUS_ENUM.optional(),
           note: z.string().max(300).optional(),
         })
@@ -385,6 +438,8 @@ function createFoodInventoryServer() {
       storage_location,
       expires_at,
       nutrition_notes,
+      total_cost,
+      store,
       status,
       note,
     }) => {
@@ -425,6 +480,8 @@ function createFoodInventoryServer() {
         updated.expires_at = expires_at === '' ? null : expires_at;
       }
       if (nutrition_notes !== undefined) updated.nutrition_notes = nutrition_notes.trim();
+      if (total_cost !== undefined) updated.total_cost = total_cost;
+      if (store !== undefined) updated.store = store;
       if (status) {
         updated.status = status;
         if (status === 'discarded') actions.push('discarded');
@@ -480,9 +537,30 @@ function createFoodInventoryServer() {
           .describe(
             'Optional tested recipe to log/increment in the recipes tab after deducting ingredients.'
           ),
+        yield_items: z
+          .array(
+            z.object({
+              name: z.string().trim().min(1).max(200),
+              category: CATEGORY_ENUM.default('frozen_meal'),
+              storage_location: LOCATION_ENUM.default('freezer'),
+              quantity: z.number().finite().positive().max(100_000).default(1),
+              unit: z.string().trim().min(1).max(50).default('portions'),
+              expires_at: DATE_YYYY_MM_DD.optional(),
+              calories: z.number().finite().nonnegative().max(50_000).optional(),
+              protein_g: z.number().finite().nonnegative().max(5_000).optional(),
+              carbs_g: z.number().finite().nonnegative().max(5_000).optional(),
+              fat_g: z.number().finite().nonnegative().max(5_000).optional(),
+              nutrition_notes: z.string().max(500).optional(),
+            })
+          )
+          .max(20)
+          .optional()
+          .describe(
+            'Optional cooked leftovers or meal-prep portions produced by this batch to add back into inventory.'
+          ),
       },
     },
-    async ({ items, recipe_note, recipe }) => {
+    async ({ items, recipe_note, recipe, yield_items }) => {
       const all = await getAllItems();
       const now = new Date().toISOString();
       const updates = [];
@@ -526,6 +604,47 @@ function createFoodInventoryServer() {
 
       await batchUpdateItems(updates, logEntries);
 
+      let yieldedRows;
+      let yieldWarning;
+      if (yield_items && yield_items.length > 0) {
+        try {
+          const newRows = [];
+          const yieldLogs = [];
+          for (const y of yield_items) {
+            const id = crypto.randomUUID().slice(0, 12);
+            const row = {
+              id,
+              name: y.name,
+              category: y.category,
+              storage_location: y.storage_location,
+              quantity: y.quantity,
+              unit: y.unit,
+              expires_at: y.expires_at || null,
+              nutrition_notes: formatNutritionNotes(y),
+              added_at: now,
+              updated_at: now,
+              status: 'active',
+              total_cost: null,
+              store: '',
+            };
+            newRows.push(row);
+            yieldLogs.push({
+              id: crypto.randomUUID().slice(0, 12),
+              item_id: id,
+              item_name: row.name,
+              action: 'added',
+              delta_quantity: row.quantity,
+              timestamp: now,
+              note: `Yield from ${recipe?.name || recipe_note || 'batch cooking'}`,
+            });
+          }
+          await appendItems(newRows, yieldLogs);
+          yieldedRows = newRows;
+        } catch (err) {
+          yieldWarning = err?.message || String(err);
+        }
+      }
+
       let recipeResult;
       let recipeWarning;
       if (recipe) {
@@ -553,6 +672,8 @@ function createFoodInventoryServer() {
       return textResult({
         consumed_count: updates.length,
         items: updates.map((u) => u.item),
+        ...(yieldedRows ? { yielded_items: yieldedRows } : {}),
+        ...(yieldWarning ? { yield_warning: yieldWarning } : {}),
         ...(recipeResult ? { recipe: recipeResult } : {}),
         ...(recipeWarning ? { recipe_warning: recipeWarning } : {}),
       });
@@ -607,7 +728,7 @@ function createFoodInventoryServer() {
     'get_inventory_summary',
     {
       description:
-        'Get a compact summary of active inventory by storage location, expired items, items expiring within 7 days, frozen meals, and disliked recipes to avoid.',
+        'Get a compact summary of active inventory by storage location, expired items, items expiring within 7 days, stale undated fridge perishables, frozen meals, recent waste, and disliked recipes to avoid.',
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {},
     },
@@ -616,10 +737,12 @@ function createFoodInventoryServer() {
       const active = all.filter((i) => i.status === 'active');
       const nowMs = Date.now();
       const sevenDaysMs = nowMs + 7 * 86_400_000;
+      const thirtyDaysAgoMs = nowMs - 30 * 86_400_000;
 
       const byLocation = { fridge: 0, freezer: 0, pantry: 0 };
       const expiredItems = [];
       const expiringSoon = [];
+      const staleUndatedPerishables = [];
       const frozenMeals = [];
 
       for (const item of active) {
@@ -643,6 +766,25 @@ function createFoodInventoryServer() {
               expiringSoon.push(entry);
             }
           }
+        } else if (
+          item.storage_location === 'fridge' &&
+          ['produce', 'protein', 'dairy'].includes(item.category) &&
+          item.added_at
+        ) {
+          const addedMs = new Date(item.added_at).getTime();
+          if (!isNaN(addedMs)) {
+            const ageDays = Math.floor((nowMs - addedMs) / 86_400_000);
+            if (ageDays >= 5) {
+              staleUndatedPerishables.push({
+                id: item.id,
+                name: item.name,
+                category: item.category,
+                quantity: item.quantity,
+                unit: item.unit,
+                fridge_days: ageDays,
+              });
+            }
+          }
         }
         if (item.storage_location === 'freezer' || item.category === 'frozen_meal') {
           const addedMs = item.added_at ? new Date(item.added_at).getTime() : NaN;
@@ -659,6 +801,12 @@ function createFoodInventoryServer() {
         }
       }
 
+      const discardedLast30d = all.filter((i) => {
+        if (i.status !== 'discarded' || !i.updated_at) return false;
+        const ms = new Date(i.updated_at).getTime();
+        return !isNaN(ms) && ms >= thirtyDaysAgoMs;
+      });
+
       const dislikedRecipes = recipes
         .filter(
           (r) =>
@@ -672,9 +820,19 @@ function createFoodInventoryServer() {
       return textResult({
         total_active_items: active.length,
         by_location: byLocation,
-        expired_items: expiredItems,
-        expiring_within_7_days: expiringSoon,
-        freezer_items: frozenMeals,
+        expired_items: expiredItems.slice(0, 50),
+        expiring_within_7_days: expiringSoon.slice(0, 50),
+        stale_undated_perishables: staleUndatedPerishables.slice(0, 30),
+        freezer_items: frozenMeals.slice(0, 50),
+        waste_last_30d: {
+          discarded_count: discardedLast30d.length,
+          discarded_sample: discardedLast30d.slice(0, 20).map((i) => ({
+            name: i.name,
+            category: i.category,
+            quantity: i.quantity,
+            unit: i.unit,
+          })),
+        },
         total_historical_records: all.length,
         recipes_summary: {
           total_recipes: recipes.length,
@@ -778,6 +936,327 @@ function createFoodInventoryServer() {
         total_matching: filtered.length,
         returned: Math.min(filtered.length, limit),
         recipes: filtered.slice(0, limit),
+      });
+    }
+  );
+
+  // 9. log_receipt
+  server.registerTool(
+    'log_receipt',
+    {
+      description:
+        'Log a grocery or food trip receipt total to the receipts tab for low-friction weekly/monthly budget tracking.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        store: z.string().trim().min(1).max(100),
+        total_paid: z.number().finite().positive().max(100_000),
+        date: DATE_YYYY_MM_DD.optional().describe('Receipt date YYYY-MM-DD (defaults to today)'),
+        category: RECEIPT_CATEGORY_ENUM.default('groceries'),
+        note: z.string().max(300).optional(),
+      },
+    },
+    async ({ store, total_paid, date, category, note }) => {
+      const receipt = {
+        id: crypto.randomUUID().slice(0, 12),
+        date: date || new Date().toISOString().slice(0, 10),
+        store,
+        total_paid: Number(total_paid.toFixed(2)),
+        category,
+        note: note ? note.trim() : '',
+      };
+      await appendReceipt(receipt);
+      return textResult({ logged: true, receipt });
+    }
+  );
+
+  // 10. set_budget
+  server.registerTool(
+    'set_budget',
+    {
+      description:
+        'Set or update a weekly or monthly food spending cap in the budgets tab.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        period: BUDGET_PERIOD_ENUM.default('monthly'),
+        category: BUDGET_CATEGORY_ENUM.default('all'),
+        cap_amount: z.number().finite().positive().max(1_000_000),
+      },
+    },
+    async ({ period, category, cap_amount }) => {
+      const now = new Date().toISOString();
+      const res = await upsertBudget({
+        id: crypto.randomUUID().slice(0, 12),
+        period,
+        category,
+        cap_amount: Number(cap_amount.toFixed(2)),
+        updated_at: now,
+      });
+      return textResult(res);
+    }
+  );
+
+  // 11. get_budget_report
+  server.registerTool(
+    'get_budget_report',
+    {
+      description:
+        'Get weekly/monthly spend vs. budget caps from receipts, store spend breakdown, discarded food waste cost with price coverage, and optional store price comparison.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        period: BUDGET_PERIOD_ENUM.default('monthly'),
+        store: z.string().trim().min(1).max(100).optional(),
+        item_query: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe('Optional keyword to compare unit prices across stores'),
+      },
+    },
+    async ({ period, store, item_query }) => {
+      const { receipts, budgets, items } = await getBudgetDataset();
+      const now = new Date();
+      let startDateStr;
+      let endDateStr;
+
+      if (period === 'weekly') {
+        const utcDay = now.getUTCDay();
+        const diffToMon = (utcDay + 6) % 7;
+        const mon = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - diffToMon)
+        );
+        const sun = new Date(mon.getTime() + 6 * 86_400_000);
+        startDateStr = mon.toISOString().slice(0, 10);
+        endDateStr = sun.toISOString().slice(0, 10);
+      } else {
+        const y = now.getUTCFullYear();
+        const m = now.getUTCMonth();
+        startDateStr = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
+        endDateStr = new Date(Date.UTC(y, m + 1, 0)).toISOString().slice(0, 10);
+      }
+
+      const storeFilter = store ? store.toLowerCase() : null;
+      const periodReceipts = receipts.filter((r) => {
+        if (!r.date || r.date < startDateStr || r.date > endDateStr) return false;
+        if (storeFilter && !r.store.toLowerCase().includes(storeFilter)) return false;
+        return true;
+      });
+
+      const totalSpent = Number(
+        periodReceipts.reduce((sum, r) => sum + (Number(r.total_paid) || 0), 0).toFixed(2)
+      );
+
+      const spendByCategory = {};
+      const spendByStoreMap = new Map();
+      for (const r of periodReceipts) {
+        spendByCategory[r.category] = Number(
+          ((spendByCategory[r.category] || 0) + (Number(r.total_paid) || 0)).toFixed(2)
+        );
+        const storeKey = r.store || 'Unknown';
+        const prev = spendByStoreMap.get(storeKey) || { store: storeKey, total_paid: 0, trips: 0 };
+        prev.total_paid = Number((prev.total_paid + (Number(r.total_paid) || 0)).toFixed(2));
+        prev.trips += 1;
+        spendByStoreMap.set(storeKey, prev);
+      }
+
+      const activeBudgets = budgets.filter((b) => b.period === period);
+      const budgetStatus = activeBudgets.map((b) => {
+        const spent = b.category === 'all' ? totalSpent : spendByCategory[b.category] || 0;
+        const remaining = Number((b.cap_amount - spent).toFixed(2));
+        const pctUsed = b.cap_amount > 0 ? Number(((spent / b.cap_amount) * 100).toFixed(1)) : 0;
+        return {
+          category: b.category,
+          cap_amount: b.cap_amount,
+          spent,
+          remaining,
+          pct_used: pctUsed,
+          over_budget: spent > b.cap_amount,
+        };
+      });
+
+      const periodDiscarded = items.filter((i) => {
+        if (i.status !== 'discarded' || !i.updated_at) return false;
+        const d = i.updated_at.slice(0, 10);
+        return d >= startDateStr && d <= endDateStr;
+      });
+      const pricedDiscarded = periodDiscarded.filter((i) => i.total_cost !== null);
+      const wastedCost = Number(
+        pricedDiscarded.reduce((sum, i) => sum + (i.total_cost || 0), 0).toFixed(2)
+      );
+
+      const pricedItems = items.filter((i) => i.total_cost !== null && i.store);
+      const itemQueryLower = item_query ? item_query.toLowerCase() : null;
+      const comparisonMap = new Map();
+      for (const item of pricedItems) {
+        if (itemQueryLower && !item.name.toLowerCase().includes(itemQueryLower)) continue;
+        if (storeFilter && !item.store.toLowerCase().includes(storeFilter)) continue;
+        const qty = item.quantity > 0 ? item.quantity : 1;
+        const unitCost = item.total_cost / qty;
+        const key = `${normalizeRecipeName(item.name)}__${item.unit.toLowerCase()}`;
+        let entry = comparisonMap.get(key);
+        if (!entry) {
+          entry = {
+            name: item.name,
+            unit: item.unit,
+            stores: new Map(),
+          };
+          comparisonMap.set(key, entry);
+        }
+        const storeName = item.store;
+        const sEntry = entry.stores.get(storeName) || {
+          store: storeName,
+          total_cost_sum: 0,
+          unit_cost_sum: 0,
+          samples: 0,
+          last_cost: item.total_cost,
+        };
+        sEntry.total_cost_sum += item.total_cost;
+        sEntry.unit_cost_sum += unitCost;
+        sEntry.samples += 1;
+        sEntry.last_cost = item.total_cost;
+        entry.stores.set(storeName, sEntry);
+      }
+
+      const itemPriceComparison = Array.from(comparisonMap.values())
+        .map((entry) => {
+          const stores = Array.from(entry.stores.values())
+            .map((s) => ({
+              store: s.store,
+              avg_unit_cost: Number((s.unit_cost_sum / s.samples).toFixed(4)),
+              last_cost: Number(s.last_cost.toFixed(2)),
+              samples: s.samples,
+            }))
+            .sort((a, b) => a.avg_unit_cost - b.avg_unit_cost);
+          return {
+            name: entry.name,
+            unit: entry.unit,
+            cheapest_store: stores[0]?.store || null,
+            stores,
+          };
+        })
+        .slice(0, 30);
+
+      return textResult({
+        period,
+        window: { start: startDateStr, end: endDateStr },
+        receipt_count: periodReceipts.length,
+        total_spent: totalSpent,
+        spend_by_category: spendByCategory,
+        spend_by_store: Array.from(spendByStoreMap.values()).sort(
+          (a, b) => b.total_paid - a.total_paid
+        ),
+        budget_status: budgetStatus,
+        waste_summary: {
+          discarded_count: periodDiscarded.length,
+          priced_discarded_count: pricedDiscarded.length,
+          price_coverage_pct:
+            periodDiscarded.length > 0
+              ? Number(((pricedDiscarded.length / periodDiscarded.length) * 100).toFixed(1))
+              : 100,
+          estimated_wasted_cost: wastedCost,
+        },
+        item_pricing_coverage: {
+          priced_items: items.filter((i) => i.total_cost !== null).length,
+          total_items: items.length,
+        },
+        item_price_comparison: itemPriceComparison,
+      });
+    }
+  );
+
+  // 12. get_shopping_list
+  server.registerTool(
+    'get_shopping_list',
+    {
+      description:
+        'Generate a restock and meal-plan shopping list from recently depleted/discarded items and optional planned recipe names without duplicating items already in stock.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        lookback_days: z.number().int().min(1).max(90).default(14),
+        recipe_names: z
+          .array(z.string().trim().min(1).max(200))
+          .max(20)
+          .optional()
+          .describe('Optional planned recipe names to check key_ingredients against active stock'),
+      },
+    },
+    async ({ lookback_days, recipe_names }) => {
+      const { items, recipes } = await getItemsAndRecipes();
+      const activeItems = items.filter((i) => i.status === 'active');
+      const activeNamesNorm = new Set(activeItems.map((i) => normalizeRecipeName(i.name)));
+      const nowMs = Date.now();
+      const cutoffMs = nowMs - lookback_days * 86_400_000;
+
+      const depletedMap = new Map();
+      for (const item of items) {
+        if (item.status === 'active' || !item.updated_at) continue;
+        const updatedMs = new Date(item.updated_at).getTime();
+        if (isNaN(updatedMs) || updatedMs < cutoffMs) continue;
+        const norm = normalizeRecipeName(item.name);
+        if (activeNamesNorm.has(norm)) continue;
+        if (!depletedMap.has(norm)) {
+          depletedMap.set(norm, {
+            name: item.name,
+            category: item.category,
+            last_status: item.status,
+            preferred_store: item.store || undefined,
+            unit: item.unit,
+            depleted_at: item.updated_at.slice(0, 10),
+          });
+        }
+      }
+
+      const recipeGaps = [];
+      if (recipe_names && recipe_names.length > 0) {
+        for (const reqName of recipe_names) {
+          const normReq = normalizeRecipeName(reqName);
+          const match =
+            recipes.find((r) => normalizeRecipeName(r.name) === normReq) ||
+            recipes.find((r) => normalizeRecipeName(r.name).includes(normReq));
+          if (!match) {
+            recipeGaps.push({ recipe_query: reqName, found: false });
+            continue;
+          }
+          const ingredients = (match.key_ingredients || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const available = [];
+          const missing = [];
+          for (const ing of ingredients) {
+            const ingLow = ing.toLowerCase();
+            const inStock = activeItems.some(
+              (a) =>
+                a.name.toLowerCase().includes(ingLow) || ingLow.includes(a.name.toLowerCase())
+            );
+            if (inStock) available.push(ing);
+            else missing.push(ing);
+          }
+          recipeGaps.push({
+            recipe_name: match.name,
+            found: true,
+            available_ingredients: available,
+            missing_ingredients: missing,
+          });
+        }
+      }
+
+      const sevenDaysMs = nowMs + 7 * 86_400_000;
+      const expiringSoon = activeItems
+        .filter((i) => {
+          if (!i.expires_at) return false;
+          const ms = parseExpiryEndOfDayMs(i.expires_at);
+          return !isNaN(ms) && ms >= nowMs && ms <= sevenDaysMs;
+        })
+        .slice(0, 20)
+        .map((i) => ({ name: i.name, quantity: i.quantity, unit: i.unit, expires_at: i.expires_at }));
+
+      return textResult({
+        lookback_days,
+        depleted_recently: Array.from(depletedMap.values()).slice(0, 50),
+        recipe_gaps: recipeGaps,
+        expiring_soon_to_use_first: expiringSoon,
       });
     }
   );
