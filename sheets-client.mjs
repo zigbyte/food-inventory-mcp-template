@@ -30,6 +30,21 @@ export const LOG_HEADERS = [
   'note',
 ];
 
+export const RECIPES_HEADERS = [
+  'id',
+  'name',
+  'rating',
+  'would_make_again',
+  'tags',
+  'key_ingredients',
+  'nutrition_notes',
+  'opinion_notes',
+  'times_made',
+  'last_made_at',
+  'created_at',
+  'updated_at',
+];
+
 let initializedSheetId = null;
 let initPromise = null;
 let writeQueue = Promise.resolve();
@@ -112,6 +127,7 @@ export async function getOrCreateSpreadsheetId() {
       sheets: [
         { properties: { title: 'items' } },
         { properties: { title: 'inventory_log' } },
+        { properties: { title: 'recipes' } },
       ],
     }),
   });
@@ -148,6 +164,9 @@ export async function ensureInitialized() {
       if (!existingTitles.has('inventory_log')) {
         requests.push({ addSheet: { properties: { title: 'inventory_log' } } });
       }
+      if (!existingTitles.has('recipes')) {
+        requests.push({ addSheet: { properties: { title: 'recipes' } } });
+      }
       if (requests.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
           method: 'POST',
@@ -156,11 +175,12 @@ export async function ensureInitialized() {
       }
 
       const headerBatch = await sheetsFetch(
-        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:K1&ranges=inventory_log!A1:G1`
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:K1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1`
       );
       const ranges = headerBatch.valueRanges || [];
       const itemsHeaderMissing = !ranges[0]?.values || ranges[0].values.length === 0;
       const logHeaderMissing = !ranges[1]?.values || ranges[1].values.length === 0;
+      const recipesHeaderMissing = !ranges[2]?.values || ranges[2].values.length === 0;
 
       const headerUpdates = [];
       if (itemsHeaderMissing) {
@@ -168,6 +188,9 @@ export async function ensureInitialized() {
       }
       if (logHeaderMissing) {
         headerUpdates.push({ range: 'inventory_log!A1:G1', values: [LOG_HEADERS] });
+      }
+      if (recipesHeaderMissing) {
+        headerUpdates.push({ range: 'recipes!A1:L1', values: [RECIPES_HEADERS] });
       }
       if (headerUpdates.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
@@ -339,4 +362,126 @@ export async function getInventoryLogs() {
       note: String(r[6] || ''),
     }))
     .reverse();
+}
+
+function parseRating(raw) {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+}
+
+function parseWouldMakeAgain(raw) {
+  if (raw === true || raw === false) return raw;
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'true' || s === 'yes') return true;
+  if (s === 'false' || s === 'no') return false;
+  return null;
+}
+
+function rowToRecipe(row, rowNumber) {
+  const rawTimes = parseInt(String(row[8] ?? ''), 10);
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    name: String(row[1] || '').trim(),
+    rating: parseRating(row[2]),
+    would_make_again: parseWouldMakeAgain(row[3]),
+    tags: String(row[4] || '').trim(),
+    key_ingredients: String(row[5] || '').trim(),
+    nutrition_notes: String(row[6] || '').trim(),
+    opinion_notes: String(row[7] || '').trim(),
+    times_made: Number.isFinite(rawTimes) && rawTimes >= 1 ? rawTimes : 1,
+    last_made_at: String(row[9] || '').trim(),
+    created_at: String(row[10] || '').trim(),
+    updated_at: String(row[11] || '').trim(),
+  };
+}
+
+function recipeToRow(recipe) {
+  return [
+    recipe.id,
+    recipe.name,
+    recipe.rating !== null && recipe.rating !== undefined ? Number(recipe.rating) : '',
+    recipe.would_make_again === true ? 'true' : recipe.would_make_again === false ? 'false' : '',
+    recipe.tags || '',
+    recipe.key_ingredients || '',
+    recipe.nutrition_notes || '',
+    recipe.opinion_notes || '',
+    Number.isFinite(Number(recipe.times_made)) && Number(recipe.times_made) >= 1
+      ? Number(recipe.times_made)
+      : 1,
+    recipe.last_made_at || '',
+    recipe.created_at || '',
+    recipe.updated_at || '',
+  ];
+}
+
+export async function getAllRecipes() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/recipes!A2:L?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const rows = data.values || [];
+  return rows.map((row, idx) => rowToRecipe(row, idx + 2)).filter((r) => r.id || r.name);
+}
+
+export async function getItemsAndRecipes() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent('items!A2:K')}&ranges=${encodeURIComponent('recipes!A2:L')}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const valueRanges = data.valueRanges || [];
+  const itemRows = valueRanges[0]?.values || [];
+  const recipeRows = valueRanges[1]?.values || [];
+  return {
+    items: itemRows.map((row, idx) => rowToItem(row, idx + 2)).filter((item) => item.id || item.name),
+    recipes: recipeRows
+      .map((row, idx) => rowToRecipe(row, idx + 2))
+      .filter((r) => r.id || r.name),
+  };
+}
+
+export async function appendRecipe(recipe) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/recipes!A:L:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: [recipeToRow(recipe)] }),
+      }
+    );
+  });
+}
+
+export async function updateRecipeRow(rowNumber, expectedId, recipe) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    const check = await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent(`recipes!A${rowNumber}:A${rowNumber}`)}`
+    );
+    const actualId = String(check.valueRanges?.[0]?.values?.[0]?.[0] || '').trim();
+    if (expectedId && actualId !== expectedId) {
+      throw new Error(
+        `Recipe row ${rowNumber} shifted or changed (expected ID "${expectedId}", found "${actualId}"). Please retry.`
+      );
+    }
+
+    await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: [
+          {
+            range: `recipes!A${rowNumber}:L${rowNumber}`,
+            values: [recipeToRow(recipe)],
+          },
+        ],
+      }),
+    });
+  });
 }

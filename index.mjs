@@ -8,10 +8,14 @@ import { getCredentials } from './auth-handler.mjs';
 import { getPublicOrigin, handleOAuthRoutes, verifyMcpBearerToken } from './mcp-oauth.mjs';
 import {
   appendItems,
+  appendRecipe,
   batchUpdateItems,
   getAllItems,
+  getAllRecipes,
   getInventoryLogs,
+  getItemsAndRecipes,
   updateItemRow,
+  updateRecipeRow,
 } from './sheets-client.mjs';
 
 const CATEGORY_ENUM = z.enum([
@@ -62,6 +66,112 @@ function formatNutritionNotes(input) {
   const macroStr = parts.join(', ');
   if (macroStr && input.nutrition_notes) return `${macroStr} | ${input.nutrition_notes.trim()}`;
   return macroStr || (input.nutrition_notes ? input.nutrition_notes.trim() : '');
+}
+
+const RECIPE_INPUT_SHAPE = {
+  rating: z.number().int().min(1).max(5).optional().describe('User rating 1 (hated) to 5 (loved)'),
+  would_make_again: z.boolean().optional().describe('Whether the user wants to make this again'),
+  tags: z
+    .union([z.string().max(300), z.array(z.string().trim().min(1).max(60)).max(20)])
+    .optional()
+    .describe('Comma-separated tags or array (e.g. ["high-protein", "quick"])'),
+  key_ingredients: z
+    .union([z.string().max(500), z.array(z.string().trim().min(1).max(100)).max(40)])
+    .optional()
+    .describe('Comma-separated key ingredients or array'),
+  calories: z.number().finite().nonnegative().max(50_000).optional(),
+  protein_g: z.number().finite().nonnegative().max(5_000).optional(),
+  carbs_g: z.number().finite().nonnegative().max(5_000).optional(),
+  fat_g: z.number().finite().nonnegative().max(5_000).optional(),
+  nutrition_notes: z.string().max(500).optional(),
+  opinion_notes: z.string().max(1000).optional().describe('User opinion, tweaks, or feedback'),
+};
+
+function normalizeRecipeName(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeCommaList(val) {
+  if (val === undefined) return undefined;
+  if (Array.isArray(val)) {
+    return val
+      .map((s) => String(s).trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  return String(val).trim();
+}
+
+function hasNutritionInput(input) {
+  return (
+    input.calories !== undefined ||
+    input.protein_g !== undefined ||
+    input.carbs_g !== undefined ||
+    input.fat_g !== undefined ||
+    input.nutrition_notes !== undefined
+  );
+}
+
+async function upsertRecipe(input, { defaultIncrementTimesMade = false, now = new Date().toISOString() } = {}) {
+  const all = await getAllRecipes();
+  let existing = null;
+
+  if (input.id) {
+    existing = all.find((r) => r.id === input.id);
+    if (!existing) {
+      return { error: `No recipe found with id "${input.id}".` };
+    }
+  } else {
+    const norm = normalizeRecipeName(input.name);
+    existing = all.find((r) => normalizeRecipeName(r.name) === norm) || null;
+  }
+
+  const tags = normalizeCommaList(input.tags);
+  const keyIngredients = normalizeCommaList(input.key_ingredients);
+  const nutritionProvided = hasNutritionInput(input);
+  const formattedNutrition = nutritionProvided ? formatNutritionNotes(input) : undefined;
+
+  if (existing) {
+    const inc = input.increment_times_made ?? defaultIncrementTimesMade;
+    const updated = {
+      ...existing,
+      name: input.name ? input.name.trim() : existing.name,
+      rating: input.rating !== undefined ? input.rating : existing.rating,
+      would_make_again:
+        input.would_make_again !== undefined ? input.would_make_again : existing.would_make_again,
+      tags: tags !== undefined ? tags : existing.tags,
+      key_ingredients: keyIngredients !== undefined ? keyIngredients : existing.key_ingredients,
+      nutrition_notes:
+        formattedNutrition !== undefined ? formattedNutrition : existing.nutrition_notes,
+      opinion_notes:
+        input.opinion_notes !== undefined ? input.opinion_notes.trim() : existing.opinion_notes,
+      times_made: existing.times_made + (inc ? 1 : 0),
+      last_made_at: inc ? now : existing.last_made_at || now,
+      updated_at: now,
+    };
+    await updateRecipeRow(existing.rowNumber, existing.id, updated);
+    return { action: 'updated', recipe: updated };
+  }
+
+  const created = {
+    id: crypto.randomUUID().slice(0, 12),
+    name: input.name.trim(),
+    rating: input.rating ?? null,
+    would_make_again: input.would_make_again ?? null,
+    tags: tags ?? '',
+    key_ingredients: keyIngredients ?? '',
+    nutrition_notes: formattedNutrition ?? '',
+    opinion_notes: input.opinion_notes ? input.opinion_notes.trim() : '',
+    times_made: 1,
+    last_made_at: now,
+    created_at: now,
+    updated_at: now,
+  };
+  await appendRecipe(created);
+  return { action: 'created', recipe: created };
 }
 
 function resolveTargetItem(all, { id, name_query, includeInactive = false }) {
@@ -360,9 +470,19 @@ function createFoodInventoryServer() {
           .min(1)
           .max(50),
         recipe_note: z.string().max(300).optional(),
+        recipe: z
+          .object({
+            id: z.string().trim().min(1).optional(),
+            name: z.string().trim().min(1).max(200),
+            ...RECIPE_INPUT_SHAPE,
+          })
+          .optional()
+          .describe(
+            'Optional tested recipe to log/increment in the recipes tab after deducting ingredients.'
+          ),
       },
     },
-    async ({ items, recipe_note }) => {
+    async ({ items, recipe_note, recipe }) => {
       const all = await getAllItems();
       const now = new Date().toISOString();
       const updates = [];
@@ -400,14 +520,41 @@ function createFoodInventoryServer() {
           action: 'consumed',
           delta_quantity: delta,
           timestamp: now,
-          note: reqItem.note || recipe_note || 'Recipe batch consumption',
+          note: reqItem.note || recipe_note || recipe?.name || 'Recipe batch consumption',
         });
       }
 
       await batchUpdateItems(updates, logEntries);
+
+      let recipeResult;
+      let recipeWarning;
+      if (recipe) {
+        try {
+          const res = await upsertRecipe(
+            {
+              ...recipe,
+              key_ingredients:
+                recipe.key_ingredients !== undefined
+                  ? recipe.key_ingredients
+                  : updates.map((u) => u.item.name),
+            },
+            { defaultIncrementTimesMade: true, now }
+          );
+          if (res.error) {
+            recipeWarning = res.error;
+          } else {
+            recipeResult = res;
+          }
+        } catch (err) {
+          recipeWarning = err?.message || String(err);
+        }
+      }
+
       return textResult({
         consumed_count: updates.length,
         items: updates.map((u) => u.item),
+        ...(recipeResult ? { recipe: recipeResult } : {}),
+        ...(recipeWarning ? { recipe_warning: recipeWarning } : {}),
       });
     }
   );
@@ -460,12 +607,12 @@ function createFoodInventoryServer() {
     'get_inventory_summary',
     {
       description:
-        'Get a compact summary of active inventory by storage location, expired items, items expiring within 7 days, and frozen meals.',
+        'Get a compact summary of active inventory by storage location, expired items, items expiring within 7 days, frozen meals, and disliked recipes to avoid.',
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {},
     },
     async () => {
-      const all = await getAllItems();
+      const { items: all, recipes } = await getItemsAndRecipes();
       const active = all.filter((i) => i.status === 'active');
       const nowMs = Date.now();
       const sevenDaysMs = nowMs + 7 * 86_400_000;
@@ -512,6 +659,16 @@ function createFoodInventoryServer() {
         }
       }
 
+      const dislikedRecipes = recipes
+        .filter(
+          (r) =>
+            r.would_make_again === false ||
+            (r.would_make_again === null && r.rating !== null && r.rating <= 2)
+        )
+        .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+        .slice(0, 50)
+        .map((r) => ({ name: r.name, rating: r.rating }));
+
       return textResult({
         total_active_items: active.length,
         by_location: byLocation,
@@ -519,6 +676,108 @@ function createFoodInventoryServer() {
         expiring_within_7_days: expiringSoon,
         freezer_items: frozenMeals,
         total_historical_records: all.length,
+        recipes_summary: {
+          total_recipes: recipes.length,
+          disliked_recipes: dislikedRecipes,
+        },
+      });
+    }
+  );
+
+  // 7. log_recipe
+  server.registerTool(
+    'log_recipe',
+    {
+      description:
+        'Log a tested recipe and the user rating/opinion to the recipes worksheet, or update an existing recipe in place. Check list_recipes first if unsure of exact recipe name.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1).optional().describe('Recipe ID (preferred if updating)'),
+          name: z.string().trim().min(1).max(200).optional().describe('Recipe name'),
+          increment_times_made: z
+            .boolean()
+            .default(false)
+            .describe(
+              'Set true only when logging another cook of an existing recipe; defaults to false for rating/opinion edits.'
+            ),
+          ...RECIPE_INPUT_SHAPE,
+        })
+        .refine((v) => Boolean(v.id || v.name), {
+          message: 'Provide either id or name.',
+        }),
+    },
+    async (input) => {
+      const result = await upsertRecipe(input, { defaultIncrementTimesMade: false });
+      if (result.error) {
+        return textResult(result, true);
+      }
+      return textResult(result);
+    }
+  );
+
+  // 8. list_recipes
+  server.registerTool(
+    'list_recipes',
+    {
+      description:
+        'List or search tested recipes with user ratings, opinions, tags, and nutrition notes. Call before suggesting recipes to find favorites and avoid disliked meals.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        query: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .optional()
+          .describe('Keyword search across name, tags, key_ingredients, and opinion_notes'),
+        min_rating: z.number().int().min(1).max(5).optional(),
+        max_rating: z.number().int().min(1).max(5).optional(),
+        would_make_again: z.boolean().optional(),
+        tag: z.string().trim().min(1).max(60).optional(),
+        sort_by: z.enum(['last_made_at', 'rating', 'times_made', 'name']).default('last_made_at'),
+        limit: z.number().int().positive().max(200).default(25),
+      },
+    },
+    async ({ query, min_rating, max_rating, would_make_again, tag, sort_by, limit }) => {
+      const all = await getAllRecipes();
+      const q = query ? query.toLowerCase() : null;
+      const t = tag ? tag.toLowerCase() : null;
+
+      const filtered = all.filter((r) => {
+        if (min_rating !== undefined && (r.rating === null || r.rating < min_rating)) return false;
+        if (max_rating !== undefined && (r.rating === null || r.rating > max_rating)) return false;
+        if (would_make_again !== undefined && r.would_make_again !== would_make_again) return false;
+        if (t) {
+          const tagList = (r.tags || '')
+            .split(',')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          if (!tagList.includes(t)) return false;
+        }
+        if (q) {
+          const hay = `${r.name} ${r.tags} ${r.key_ingredients} ${r.opinion_notes}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (sort_by === 'name') return a.name.localeCompare(b.name);
+        if (sort_by === 'times_made') return b.times_made - a.times_made;
+        if (sort_by === 'rating') {
+          if (a.rating === null && b.rating === null) return 0;
+          if (a.rating === null) return 1;
+          if (b.rating === null) return -1;
+          return b.rating - a.rating;
+        }
+        return (b.last_made_at || '').localeCompare(a.last_made_at || '');
+      });
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        recipes: filtered.slice(0, limit),
       });
     }
   );

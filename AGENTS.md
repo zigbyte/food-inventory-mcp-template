@@ -17,8 +17,9 @@ This document enables any autonomous coding agent to install, deploy, verify, an
 * **Google Sheets Schema (`sheets-client.mjs`):**
   * `items` (`A1:K1`): `id | name | category | storage_location | quantity | unit | expires_at | nutrition_notes | added_at | updated_at | status`
   * `inventory_log` (`A1:G1`): `id | item_id | item_name | action | delta_quantity | timestamp | note`
+  * `recipes` (`A1:L1`): `id | name | rating | would_make_again | tags | key_ingredients | nutrition_notes | opinion_notes | times_made | last_made_at | created_at | updated_at`
   * Keep `status` (`active`, `consumed`, `discarded`) instead of deleting rows to preserve 12+ month retention.
-  * `ensureInitialized()` automatically creates missing tabs and header rows on first request.
+  * `ensureInitialized()` automatically creates missing tabs and header rows on first request without modifying existing tabs or rows.
 
 ---
 

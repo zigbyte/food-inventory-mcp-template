@@ -8,9 +8,10 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 
 ## How It Works
 
-* **Cloud Database (Google Sheets):** Stores data in two tabs of a private Google Sheet via the **Google Sheets API v4**:
+* **Cloud Database (Google Sheets):** Stores data in three tabs of a private Google Sheet via the **Google Sheets API v4**:
   * `items` (`id`, `name`, `category`, `storage_location`, `quantity`, `unit`, `expires_at`, `nutrition_notes`, `added_at`, `updated_at`, `status`)
   * `inventory_log` (`id`, `item_id`, `item_name`, `action`, `delta_quantity`, `timestamp`, `note`) — append-only 12+ month audit trail.
+  * `recipes` (`id`, `name`, `rating`, `would_make_again`, `tags`, `key_ingredients`, `nutrition_notes`, `opinion_notes`, `times_made`, `last_made_at`, `created_at`, `updated_at`) — tested recipes with user ratings and opinions (upserted in place).
 * **Authentication (Service Account + MCP OAuth 2.1):**
   * **Cloud Run $\rightarrow$ Google Sheets:** A Google Cloud **Service Account** (`GOOGLE_SERVICE_ACCOUNT_JSON`) signs short-lived RS256 JWTs using Node's built-in `node:crypto`—no browser login and **no 7-day OAuth Testing expiration**.
   * **Gemini / Remote Clients $\rightarrow$ Cloud Run:** Built-in **MCP OAuth 2.1** (`RFC 9728`, `RFC 8414`, `RFC 7591` Dynamic Client Registration + PKCE) gated by your `MCP_AUTH_TOKEN` passcode.
@@ -22,9 +23,11 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 1. `add_items` — Batch-add groceries or frozen meals (with optional structured `calories`, `protein_g`, `carbs_g`, `fat_g`).
 2. `list_inventory` — Filter by `fridge`/`freezer`/`pantry`, `category`, `expiring_within_days`, `frozen_older_than_days`, `sort_by`, and `limit` (defaults to `status: "active"`, `limit: 100`).
 3. `consume_or_update_item` — Subtract `consume_quantity`, set `new_quantity`, move `storage_location`, edit `expires_at` (`YYYY-MM-DD` or `""` to clear) / `nutrition_notes`, or mark `consumed`/`discarded`.
-4. `consume_batch` — Atomically consume multiple ingredients in one batch when cooking a recipe.
+4. `consume_batch` — Atomically consume multiple ingredients in one batch when cooking a recipe (optionally passing `recipe` to log/increment the tested recipe in `recipes`).
 5. `search_inventory` — Keyword search across active items; pass `include_history: true` to include consumed/discarded items and 12+ month logs.
-6. `get_inventory_summary` — Compact snapshot of counts by location, expired items, items expiring within 7 days, and frozen meals.
+6. `get_inventory_summary` — Compact snapshot of counts by location, expired items, items expiring within 7 days, frozen meals, and `recipes_summary.disliked_recipes` to avoid.
+7. `log_recipe` — Log a tested recipe and the user's rating (`1–5`), `would_make_again`, tags, key ingredients, nutrition notes, and `opinion_notes` (upserts by `id` or normalized `name`).
+8. `list_recipes` — Filter and sort tested recipes by keyword, `min_rating`, `max_rating`, `would_make_again`, or `tag`.
 
 ---
 
