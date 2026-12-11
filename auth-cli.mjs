@@ -61,7 +61,7 @@ const server = http.createServer(async (req, res) => {
 
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(
-      `<h2>Food Inventory MCP Authorized!</h2>
+      `<h2>Vault MCP Authorized!</h2>
        <p>Tokens saved to <code>${TOKEN_FILE}</code> (mode 0600).</p>
        <p>Google Sheet: <a href="${sheetUrl}">${sheetUrl}</a></p>
        <p>You can close this tab now.</p>`

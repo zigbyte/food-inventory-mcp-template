@@ -1,6 +1,6 @@
 # AGENTS.md — Autonomous Installation & Troubleshooting Guide
 
-This document enables any autonomous coding agent to install, deploy, verify, and troubleshoot **Food Inventory MCP** from scratch using the user's Google Cloud Console (`gcloud` CLI) and Google Sheets.
+This document enables any autonomous coding agent to install, deploy, verify, and troubleshoot **Vault MCP** from scratch using the user's Google Cloud Console (`gcloud` CLI) and Google Sheets.
 
 ---
 
@@ -12,14 +12,15 @@ This document enables any autonomous coding agent to install, deploy, verify, an
 * **Google Front End `/healthz` Reservation:** On Cloud Run `.run.app` domains, `/healthz` is intercepted by Google Front End and returns a Google `404`. Verify service health via `POST /mcp` (returns `401` with `WWW-Authenticate` without auth, or `200` SSE with auth).
 * **Authentication Precedence (`auth-handler.mjs`):**
   1. `GOOGLE_SERVICE_ACCOUNT_JSON` env var (preferred for Cloud Run; never expires).
-  2. `~/.local/share/food-inventory-mcp/service-account.json` file.
-  3. `GOOGLE_REFRESH_TOKEN` env var or `~/.local/share/food-inventory-mcp/.tokens.json` (OAuth 2.0 fallback).
+  2. `~/.local/share/vault/service-account.json` file (falls back to `~/.local/share/food-inventory-mcp/`).
+  3. `GOOGLE_REFRESH_TOKEN` env var or `~/.local/share/vault/.tokens.json` (OAuth 2.0 fallback).
 * **Google Sheets Schema (`sheets-client.mjs`):**
   * `items` (`A1:M1`): `id | name | category | storage_location | quantity | unit | expires_at | nutrition_notes | added_at | updated_at | status | total_cost | store`
   * `inventory_log` (`A1:G1`): `id | item_id | item_name | action | delta_quantity | timestamp | note`
   * `recipes` (`A1:L1`): `id | name | rating | would_make_again | tags | key_ingredients | nutrition_notes | opinion_notes | times_made | last_made_at | created_at | updated_at`
   * `receipts` (`A1:F1`): `id | date | store | total_paid | category | note`
   * `budgets` (`A1:E1`): `id | period | category | cap_amount | updated_at`
+  * `gym_equipment` (`A1:K1`): `id | name | category | location | quantity | weight_or_resistance | increments | attachments_or_notes | status | added_at | updated_at`
   * Keep `status` (`active`, `consumed`, `discarded`) instead of deleting rows to preserve 12+ month retention.
   * `ensureInitialized()` automatically creates missing tabs and appends missing trailing header columns (e.g. `items!L1:M1`) without modifying existing tabs or rows.
 
@@ -27,7 +28,7 @@ This document enables any autonomous coding agent to install, deploy, verify, an
 
 ## 2. Automated End-to-End Setup Procedure (From Scratch)
 
-Follow these steps from the repository root (`food-inventory-mcp/`). Each block re-resolves variables so it works even if commands run in separate shells.
+Follow these steps from the repository root (`vault/`). Each block re-resolves variables so it works even if commands run in separate shells.
 
 ### Step 1: Verify Tooling, GCP Project & Billing
 ```bash

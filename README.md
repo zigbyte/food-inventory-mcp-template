@@ -1,19 +1,20 @@
-# Food Inventory MCP
+# Vault MCP
 
-A **$0-cost**, cloud-hosted **Model Context Protocol (MCP)** server that stores your fridge, freezer, and pantry inventory in a private **Google Sheet** and runs on **Google Cloud Run** (with local `stdio` support as well).
+A **$0-cost**, cloud-hosted **Model Context Protocol (MCP)** server that stores your food inventory, recipes, grocery budgets, and **gym equipment inventory** in a private **Google Sheet** and runs on **Google Cloud Run** (with local `stdio` support as well).
 
-Designed so an AI assistant can track what ingredients and frozen meals you have (with 12+ month history) and suggest recipes aligned with your health and fitness goals.
+Designed so an AI assistant can track what ingredients and frozen meals you have (with 12+ month history), suggest recipes aligned with your health and fitness goals, **and generate workouts tailored to your exact gym equipment**.
 
 ---
 
 ## How It Works
 
-* **Cloud Database (Google Sheets):** Stores data in five tabs of a private Google Sheet via the **Google Sheets API v4**:
+* **Cloud Database (Google Sheets):** Stores data in six tabs of a private Google Sheet via the **Google Sheets API v4**:
   * `items` (`id`, `name`, `category`, `storage_location`, `quantity`, `unit`, `expires_at`, `nutrition_notes`, `added_at`, `updated_at`, `status`, `total_cost`, `store`)
   * `inventory_log` (`id`, `item_id`, `item_name`, `action`, `delta_quantity`, `timestamp`, `note`) — append-only 12+ month audit trail.
   * `recipes` (`id`, `name`, `rating`, `would_make_again`, `tags`, `key_ingredients`, `nutrition_notes`, `opinion_notes`, `times_made`, `last_made_at`, `created_at`, `updated_at`) — tested recipes with user ratings and opinions (upserted in place).
   * `receipts` (`id`, `date`, `store`, `total_paid`, `category`, `note`) — low-friction trip-level grocery/food spend log.
   * `budgets` (`id`, `period`, `category`, `cap_amount`, `updated_at`) — weekly/monthly spending caps.
+  * `gym_equipment` (`id`, `name`, `category`, `location`, `quantity`, `weight_or_resistance`, `increments`, `attachments_or_notes`, `status`, `added_at`, `updated_at`) — home/commercial gym equipment inventory for workout generation.
 * **Authentication (Service Account + MCP OAuth 2.1):**
   * **Cloud Run $\rightarrow$ Google Sheets:** A Google Cloud **Service Account** (`GOOGLE_SERVICE_ACCOUNT_JSON`) signs short-lived RS256 JWTs using Node's built-in `node:crypto`—no browser login and **no 7-day OAuth Testing expiration**.
   * **Gemini / Remote Clients $\rightarrow$ Cloud Run:** Built-in **MCP OAuth 2.1** (`RFC 9728`, `RFC 8414`, `RFC 7591` Dynamic Client Registration + PKCE) gated by your `MCP_AUTH_TOKEN` passcode.
@@ -34,6 +35,9 @@ Designed so an AI assistant can track what ingredients and frozen meals you have
 10. `set_budget` — Set or update a `weekly` or `monthly` spending cap (`all`, `groceries`, `dining`, `supplements`, `other`).
 11. `get_budget_report` — Weekly/monthly spend vs. budget caps, spend by store, discarded waste cost with price-coverage `%`, and optional store unit-price comparison.
 12. `get_shopping_list` — Generate a restock and meal-plan shopping list from recently depleted/discarded items (`lookback_days`) and optional planned `recipe_names`.
+13. `add_gym_equipment` — Batch-add gym or home workout equipment (weights, increments, bench angles, cable attachments, location).
+14. `update_gym_equipment` — Update equipment specs, location, or `status` (`active` | `maintenance` | `retired`).
+15. `list_gym_equipment` — Filter gym equipment by `location`, `category`, `status`, or keyword (also surfaces `maintenance_items` so broken gear is excluded).
 
 ### What You Can Do (Sample Prompts)
 
@@ -57,6 +61,9 @@ Once connected in Gemini (or any MCP client), you can talk to your kitchen & gro
 * **Track budgets, food waste & cheapest stores:**
   > *"Set my monthly grocery budget to $450."* / *"How much have I spent this month, how much food did I waste, and where is chicken breast cheapest?"*
   *(Calls `set_budget` / `get_budget_report`.)*
+* **Log gym gear & generate equipment-aware workouts:**
+  > *"Add my adjustable dumbbells (quantity 2, 5–50 lb per hand, 2.5 lb increments) and adjustable bench (flat/incline/decline) to `home_gym`."* / *"Build a 45-minute upper-body hypertrophy workout using only my active home gym equipment."*
+  *(Calls `add_gym_equipment` / `list_gym_equipment`.)*
 
 ---
 

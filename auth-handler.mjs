@@ -7,14 +7,20 @@ export const AUTH_PORT = 3002;
 export const REDIRECT_URI = `http://localhost:${AUTH_PORT}/auth/callback`;
 export const SCOPES = 'https://www.googleapis.com/auth/spreadsheets';
 
+const DEFAULT_VAULT_DATA_DIR = path.join(os.homedir(), '.local', 'share', 'vault');
+const LEGACY_DATA_DIR = path.join(os.homedir(), '.local', 'share', 'food-inventory-mcp');
+
 export const DATA_DIR =
+  process.env.VAULT_DATA_DIR ||
   process.env.FOOD_MCP_DATA_DIR ||
-  path.join(os.homedir(), '.local', 'share', 'food-inventory-mcp');
+  (fs.existsSync(DEFAULT_VAULT_DATA_DIR) || !fs.existsSync(LEGACY_DATA_DIR)
+    ? DEFAULT_VAULT_DATA_DIR
+    : LEGACY_DATA_DIR);
 
 export const TOKEN_FILE = path.join(DATA_DIR, '.tokens.json');
 const SERVICE_ACCOUNT_FILE = path.join(DATA_DIR, 'service-account.json');
 
-const ALLOWED_ENV_PREFIXES = ['GOOGLE_', 'MCP_', 'FOOD_MCP_', 'ALLOW_UNAUTHENTICATED_DEV'];
+const ALLOWED_ENV_PREFIXES = ['GOOGLE_', 'MCP_', 'VAULT_', 'FOOD_MCP_', 'ALLOW_UNAUTHENTICATED_DEV'];
 let envLoaded = false;
 
 function isAllowedEnvKey(key) {

@@ -197,7 +197,7 @@ export async function handleOAuthRoutes(req, res, url, { mcpAuthToken, fallbackP
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Authorize Food Inventory MCP</title>
+  <title>Authorize Vault MCP</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background:#0f172a; color:#f1f5f9; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; }
     .card { background:#1e293b; border:1px solid #334155; border-radius:16px; padding:28px; max-width:400px; width:90%; box-shadow:0 20px 50px rgba(0,0,0,.4); }
@@ -211,8 +211,8 @@ export async function handleOAuthRoutes(req, res, url, { mcpAuthToken, fallbackP
 </head>
 <body>
   <form class="card" method="POST" action="/oauth/authorize">
-    <h1>Authorize Food Inventory MCP</h1>
-    <p>Enter your <code>MCP_AUTH_TOKEN</code> passcode to grant access to your Food Inventory Google Sheet.</p>
+    <h1>Authorize Vault MCP</h1>
+    <p>Enter your <code>MCP_AUTH_TOKEN</code> passcode to grant access to your Vault Google Sheet.</p>
     <input type="hidden" name="client_id" value="${escapeHtml(clientId)}" />
     <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}" />
     <input type="hidden" name="state" value="${escapeHtml(state)}" />

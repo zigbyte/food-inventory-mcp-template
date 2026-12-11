@@ -64,6 +64,20 @@ export const BUDGETS_HEADERS = [
   'updated_at',
 ];
 
+export const GYM_EQUIPMENT_HEADERS = [
+  'id',
+  'name',
+  'category',
+  'location',
+  'quantity',
+  'weight_or_resistance',
+  'increments',
+  'attachments_or_notes',
+  'status',
+  'added_at',
+  'updated_at',
+];
+
 let initializedSheetId = null;
 let initPromise = null;
 let writeQueue = Promise.resolve();
@@ -142,13 +156,14 @@ export async function getOrCreateSpreadsheetId() {
   const created = await sheetsFetch(SHEETS_API, {
     method: 'POST',
     body: JSON.stringify({
-      properties: { title: 'Food Inventory (MCP)' },
+      properties: { title: 'Vault' },
       sheets: [
         { properties: { title: 'items' } },
         { properties: { title: 'inventory_log' } },
         { properties: { title: 'recipes' } },
         { properties: { title: 'receipts' } },
         { properties: { title: 'budgets' } },
+        { properties: { title: 'gym_equipment' } },
       ],
     }),
   });
@@ -194,6 +209,9 @@ export async function ensureInitialized() {
       if (!existingTitles.has('budgets')) {
         requests.push({ addSheet: { properties: { title: 'budgets' } } });
       }
+      if (!existingTitles.has('gym_equipment')) {
+        requests.push({ addSheet: { properties: { title: 'gym_equipment' } } });
+      }
       if (requests.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}:batchUpdate`, {
           method: 'POST',
@@ -202,7 +220,7 @@ export async function ensureInitialized() {
       }
 
       const headerBatch = await sheetsFetch(
-        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1`
+        `${SHEETS_API}/${encodedId}/values:batchGet?ranges=items!A1:M1&ranges=inventory_log!A1:G1&ranges=recipes!A1:L1&ranges=receipts!A1:F1&ranges=budgets!A1:E1&ranges=gym_equipment!A1:K1`
       );
       const ranges = headerBatch.valueRanges || [];
       const itemsHeaderRow = ranges[0]?.values?.[0] || [];
@@ -210,6 +228,7 @@ export async function ensureInitialized() {
       const recipesHeaderMissing = !ranges[2]?.values || ranges[2].values.length === 0;
       const receiptsHeaderMissing = !ranges[3]?.values || ranges[3].values.length === 0;
       const budgetsHeaderMissing = !ranges[4]?.values || ranges[4].values.length === 0;
+      const gymHeaderMissing = !ranges[5]?.values || ranges[5].values.length === 0;
 
       const headerUpdates = [];
       if (itemsHeaderRow.length === 0) {
@@ -232,6 +251,9 @@ export async function ensureInitialized() {
       }
       if (budgetsHeaderMissing) {
         headerUpdates.push({ range: 'budgets!A1:E1', values: [BUDGETS_HEADERS] });
+      }
+      if (gymHeaderMissing) {
+        headerUpdates.push({ range: 'gym_equipment!A1:K1', values: [GYM_EQUIPMENT_HEADERS] });
       }
       if (headerUpdates.length > 0) {
         await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
@@ -665,4 +687,90 @@ export async function getBudgetDataset() {
       .map((r, idx) => rowToItem(r, idx + 2))
       .filter((i) => i.id || i.name),
   };
+}
+
+function rowToGymEquipment(row, rowNumber) {
+  return {
+    rowNumber,
+    id: String(row[0] || '').trim(),
+    name: String(row[1] || '').trim(),
+    category: String(row[2] || 'other').trim().toLowerCase(),
+    location: String(row[3] || 'home_gym').trim().toLowerCase(),
+    quantity: parseQuantity(row[4]) || 1,
+    weight_or_resistance: String(row[5] || '').trim(),
+    increments: String(row[6] || '').trim(),
+    attachments_or_notes: String(row[7] || '').trim(),
+    status: String(row[8] || 'active').trim().toLowerCase(),
+    added_at: String(row[9] || '').trim(),
+    updated_at: String(row[10] || '').trim(),
+  };
+}
+
+function gymEquipmentToRow(eq) {
+  return [
+    eq.id,
+    eq.name,
+    eq.category,
+    eq.location || 'home_gym',
+    Number.isFinite(Number(eq.quantity)) && Number(eq.quantity) > 0 ? Number(eq.quantity) : 1,
+    eq.weight_or_resistance || '',
+    eq.increments || '',
+    eq.attachments_or_notes || '',
+    eq.status || 'active',
+    eq.added_at,
+    eq.updated_at,
+  ];
+}
+
+export async function getAllGymEquipment() {
+  const spreadsheetId = await ensureInitialized();
+  const encodedId = encodeURIComponent(spreadsheetId);
+  const data = await sheetsFetch(
+    `${SHEETS_API}/${encodedId}/values/gym_equipment!A2:K?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`
+  );
+  const rows = data.values || [];
+  return rows.map((row, idx) => rowToGymEquipment(row, idx + 2)).filter((e) => e.id || e.name);
+}
+
+export async function appendGymEquipment(equipmentList) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values/gym_equipment!A:K:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: equipmentList.map(gymEquipmentToRow) }),
+      }
+    );
+  });
+}
+
+export async function updateGymEquipmentRow(rowNumber, expectedId, eq) {
+  return withWriteLock(async () => {
+    const spreadsheetId = await ensureInitialized();
+    const encodedId = encodeURIComponent(spreadsheetId);
+    const check = await sheetsFetch(
+      `${SHEETS_API}/${encodedId}/values:batchGet?ranges=${encodeURIComponent(`gym_equipment!A${rowNumber}:A${rowNumber}`)}`
+    );
+    const actualId = String(check.valueRanges?.[0]?.values?.[0]?.[0] || '').trim();
+    if (expectedId && actualId !== expectedId) {
+      throw new Error(
+        `Gym equipment row ${rowNumber} shifted or changed (expected ID "${expectedId}", found "${actualId}"). Please retry.`
+      );
+    }
+
+    await sheetsFetch(`${SHEETS_API}/${encodedId}/values:batchUpdate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: [
+          {
+            range: `gym_equipment!A${rowNumber}:K${rowNumber}`,
+            values: [gymEquipmentToRow(eq)],
+          },
+        ],
+      }),
+    });
+  });
 }

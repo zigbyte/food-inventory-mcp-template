@@ -7,15 +7,18 @@ import { z } from 'zod';
 import { getCredentials } from './auth-handler.mjs';
 import { getPublicOrigin, handleOAuthRoutes, verifyMcpBearerToken } from './mcp-oauth.mjs';
 import {
+  appendGymEquipment,
   appendItems,
   appendReceipt,
   appendRecipe,
   batchUpdateItems,
+  getAllGymEquipment,
   getAllItems,
   getAllRecipes,
   getBudgetDataset,
   getInventoryLogs,
   getItemsAndRecipes,
+  updateGymEquipmentRow,
   updateItemRow,
   updateRecipeRow,
   upsertBudget,
@@ -37,6 +40,18 @@ const STATUS_ENUM = z.enum(['active', 'consumed', 'discarded']);
 const RECEIPT_CATEGORY_ENUM = z.enum(['groceries', 'dining', 'supplements', 'other']);
 const BUDGET_PERIOD_ENUM = z.enum(['weekly', 'monthly']);
 const BUDGET_CATEGORY_ENUM = z.enum(['all', 'groceries', 'dining', 'supplements', 'other']);
+const GYM_CATEGORY_ENUM = z.enum([
+  'free_weights',
+  'barbell_plates',
+  'rack_bench',
+  'cable_machine',
+  'cardio',
+  'bands_mobility',
+  'bodyweight',
+  'accessories',
+  'other',
+]);
+const GYM_STATUS_ENUM = z.enum(['active', 'maintenance', 'retired']);
 
 const DATE_YYYY_MM_DD = z
   .string()
@@ -210,10 +225,10 @@ function resolveTargetItem(all, { id, name_query, includeInactive = false }) {
   return { target: matches[0] };
 }
 
-function createFoodInventoryServer() {
+function createVaultServer() {
   const server = new McpServer({
-    name: 'food-inventory-mcp',
-    version: '0.2.0',
+    name: 'vault',
+    version: '0.3.0',
   });
 
   // 1. add_items
@@ -1261,6 +1276,222 @@ function createFoodInventoryServer() {
     }
   );
 
+  // 13. add_gym_equipment
+  server.registerTool(
+    'add_gym_equipment',
+    {
+      description:
+        'Batch-add gym or home workout equipment to the gym_equipment worksheet so the AI can generate equipment-aware workouts. Use physical unit count for quantity (e.g. 2 for a pair of dumbbells, 1 for a single kettlebell).',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        items: z
+          .array(
+            z.object({
+              name: z.string().trim().min(1).max(200),
+              category: GYM_CATEGORY_ENUM.default('other'),
+              location: z
+                .string()
+                .trim()
+                .min(1)
+                .max(60)
+                .default('home_gym')
+                .describe('e.g. home_gym, garage, commercial_gym, travel'),
+              quantity: z
+                .number()
+                .int()
+                .positive()
+                .max(1000)
+                .default(1)
+                .describe('Physical count of individual units (e.g. 2 for a pair of dumbbells)'),
+              weight_or_resistance: z
+                .string()
+                .trim()
+                .max(200)
+                .optional()
+                .describe('e.g. "5-50 lb per hand", "45 lb bar + 2x45/25/10/5 lb plates"'),
+              increments: z
+                .string()
+                .trim()
+                .max(100)
+                .optional()
+                .describe('e.g. "2.5 lb", "5 lb", "10 lb stack"'),
+              attachments_or_notes: z
+                .string()
+                .trim()
+                .max(500)
+                .optional()
+                .describe('Bench angles (flat/incline/decline), cable pulley ratio (1:1 or 2:1) & attachments, or space/injury notes'),
+              status: GYM_STATUS_ENUM.default('active'),
+            })
+          )
+          .min(1)
+          .max(50),
+      },
+    },
+    async ({ items }) => {
+      const now = new Date().toISOString();
+      const newRows = items.map((input) => ({
+        id: crypto.randomUUID().slice(0, 12),
+        name: input.name,
+        category: input.category,
+        location: input.location.toLowerCase(),
+        quantity: input.quantity,
+        weight_or_resistance: input.weight_or_resistance || '',
+        increments: input.increments || '',
+        attachments_or_notes: input.attachments_or_notes || '',
+        status: input.status,
+        added_at: now,
+        updated_at: now,
+      }));
+      await appendGymEquipment(newRows);
+      return textResult({ added_count: newRows.length, equipment: newRows });
+    }
+  );
+
+  // 14. update_gym_equipment
+  server.registerTool(
+    'update_gym_equipment',
+    {
+      description:
+        'Update gym equipment specs, location, quantity, attachments/notes, or status (active | maintenance | retired).',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: z
+        .object({
+          id: z.string().trim().min(1).optional().describe('Equipment ID (preferred if known)'),
+          name_query: z.string().trim().min(1).max(200).optional(),
+          name: z.string().trim().min(1).max(200).optional(),
+          category: GYM_CATEGORY_ENUM.optional(),
+          location: z.string().trim().min(1).max(60).optional(),
+          quantity: z.number().int().positive().max(1000).optional(),
+          weight_or_resistance: z.string().trim().max(200).optional(),
+          increments: z.string().trim().max(100).optional(),
+          attachments_or_notes: z.string().trim().max(500).optional(),
+          status: GYM_STATUS_ENUM.optional(),
+        })
+        .refine((v) => Boolean(v.id || v.name_query), {
+          message: 'Provide either id or name_query.',
+        }),
+    },
+    async ({
+      id,
+      name_query,
+      name,
+      category,
+      location,
+      quantity,
+      weight_or_resistance,
+      increments,
+      attachments_or_notes,
+      status,
+    }) => {
+      const all = await getAllGymEquipment();
+      let target = null;
+      if (id) {
+        target = all.find((e) => e.id === id);
+        if (!target) return textResult({ error: `No gym equipment found with id "${id}".` }, true);
+      } else {
+        const q = name_query.trim().toLowerCase();
+        const matches = all.filter((e) => e.name.toLowerCase().includes(q));
+        if (matches.length === 0) {
+          return textResult({ error: `No gym equipment found matching "${name_query}".` }, true);
+        }
+        if (matches.length > 1) {
+          const exact = matches.filter((m) => m.name.toLowerCase() === q);
+          if (exact.length === 1) {
+            target = exact[0];
+          } else {
+            return textResult(
+              {
+                error: `Multiple gym equipment items match "${name_query}". Specify the exact id.`,
+                matches: matches.slice(0, 10).map((m) => ({
+                  id: m.id,
+                  name: m.name,
+                  location: m.location,
+                  status: m.status,
+                })),
+              },
+              true
+            );
+          }
+        } else {
+          target = matches[0];
+        }
+      }
+
+      const now = new Date().toISOString();
+      const updated = {
+        ...target,
+        name: name !== undefined ? name : target.name,
+        category: category !== undefined ? category : target.category,
+        location: location !== undefined ? location.toLowerCase() : target.location,
+        quantity: quantity !== undefined ? quantity : target.quantity,
+        weight_or_resistance:
+          weight_or_resistance !== undefined ? weight_or_resistance : target.weight_or_resistance,
+        increments: increments !== undefined ? increments : target.increments,
+        attachments_or_notes:
+          attachments_or_notes !== undefined ? attachments_or_notes : target.attachments_or_notes,
+        status: status !== undefined ? status : target.status,
+        updated_at: now,
+      };
+      await updateGymEquipmentRow(target.rowNumber, target.id, updated);
+      return textResult({ updated: true, equipment: updated });
+    }
+  );
+
+  // 15. list_gym_equipment
+  server.registerTool(
+    'list_gym_equipment',
+    {
+      description:
+        'List gym equipment for workout generation, optionally filtered by location, category, status, or keyword. Also surfaces maintenance_items so broken gear is excluded.',
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      inputSchema: {
+        location: z.string().trim().min(1).max(60).optional(),
+        category: GYM_CATEGORY_ENUM.optional(),
+        status: z.enum(['active', 'maintenance', 'retired', 'all']).default('active'),
+        query: z.string().trim().min(1).max(200).optional(),
+        limit: z.number().int().positive().max(200).default(100),
+      },
+    },
+    async ({ location, category, status, query, limit }) => {
+      const all = await getAllGymEquipment();
+      const locFilter = location ? location.trim().toLowerCase() : null;
+      const q = query ? query.trim().toLowerCase() : null;
+
+      const filtered = all.filter((e) => {
+        if (status !== 'all' && e.status !== status) return false;
+        if (locFilter && e.location !== locFilter) return false;
+        if (category && e.category !== category) return false;
+        if (q) {
+          const hay = `${e.name} ${e.category} ${e.weight_or_resistance} ${e.attachments_or_notes}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const byLocation = {};
+      const byCategory = {};
+      for (const e of filtered) {
+        byLocation[e.location] = (byLocation[e.location] || 0) + 1;
+        byCategory[e.category] = (byCategory[e.category] || 0) + 1;
+      }
+
+      const maintenanceItems = all
+        .filter((e) => e.status === 'maintenance' && (!locFilter || e.location === locFilter))
+        .slice(0, 20)
+        .map((e) => ({ id: e.id, name: e.name, notes: e.attachments_or_notes || undefined }));
+
+      return textResult({
+        total_matching: filtered.length,
+        returned: Math.min(filtered.length, limit),
+        by_location: byLocation,
+        by_category: byCategory,
+        maintenance_items: maintenanceItems,
+        equipment: filtered.slice(0, limit),
+      });
+    }
+  );
+
   return server;
 }
 
@@ -1275,7 +1506,7 @@ const rawPort = process.env.PORT;
 if (rawPort !== undefined && rawPort !== '') {
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    console.error(`[food-inventory-mcp] Invalid PORT="${rawPort}". Must be an integer 1..65535.`);
+    console.error(`[vault] Invalid PORT="${rawPort}". Must be an integer 1..65535.`);
     process.exit(1);
   }
 
@@ -1283,7 +1514,7 @@ if (rawPort !== undefined && rawPort !== '') {
   const allowDevNoAuth = process.env.ALLOW_UNAUTHENTICATED_DEV === '1';
   if (!mcpAuthToken && !allowDevNoAuth) {
     console.error(
-      '[food-inventory-mcp] Refusing to start HTTP mode without MCP_AUTH_TOKEN (set ALLOW_UNAUTHENTICATED_DEV=1 for local dev).'
+      '[vault] Refusing to start HTTP mode without MCP_AUTH_TOKEN (set ALLOW_UNAUTHENTICATED_DEV=1 for local dev).'
     );
     process.exit(1);
   }
@@ -1327,7 +1558,7 @@ if (rawPort !== undefined && rawPort !== '') {
         return;
       }
 
-      const mcpServer = createFoodInventoryServer();
+      const mcpServer = createVaultServer();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
       });
@@ -1368,10 +1599,10 @@ if (rawPort !== undefined && rawPort !== '') {
   process.on('SIGINT', shutdown);
 
   httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`[food-inventory-mcp] HTTP MCP server listening on port ${port} (/mcp)`);
+    console.log(`[vault] HTTP MCP server listening on port ${port} (/mcp)`);
   });
 } else {
-  const server = createFoodInventoryServer();
+  const server = createVaultServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
